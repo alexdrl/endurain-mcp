@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
-from endurain_mcp.client import API_PREFIX, AuthenticationError, EndurainClient
+from endurain_mcp.client import (
+    API_PREFIX,
+    AuthenticationError,
+    EndurainAPIError,
+    EndurainClient,
+)
 
 BASE_URL = "http://endurain.test"
 LOGIN_URL = f"{BASE_URL}{API_PREFIX}/auth/login"
@@ -159,3 +165,69 @@ def test_context_manager_closes_client(httpx_mock):
     with EndurainClient(base_url=BASE_URL, username="u", password="p") as c:
         pass  # no requests made – just verify the context manager closes the transport
     assert c._http.is_closed
+
+
+def test_error_status_carries_the_server_detail(httpx_mock):
+    httpx_mock.add_response(method="POST", url=LOGIN_URL, json=LOGIN_PAYLOAD)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE_URL}{API_PREFIX}/activities/999",
+        status_code=404,
+        json={"detail": "Activity not found"},
+    )
+
+    c = EndurainClient(base_url=BASE_URL, username="u", password="p")
+    with pytest.raises(EndurainAPIError) as excinfo:
+        c.get("/activities/999")
+
+    assert excinfo.value.status_code == 404
+    assert excinfo.value.detail == "Activity not found"
+    assert "Activity not found" in str(excinfo.value)
+    # Callers that predate EndurainAPIError still catch it
+    assert isinstance(excinfo.value, httpx.HTTPStatusError)
+
+
+def test_error_status_without_a_json_body(httpx_mock):
+    httpx_mock.add_response(method="POST", url=LOGIN_URL, json=LOGIN_PAYLOAD)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE_URL}{API_PREFIX}/protected",
+        status_code=502,
+        text="upstream is down",
+    )
+
+    c = EndurainClient(base_url=BASE_URL, username="u", password="p")
+    with pytest.raises(EndurainAPIError) as excinfo:
+        c.get("/protected")
+
+    assert excinfo.value.detail == "upstream is down"
+
+
+@pytest.mark.httpx_mock(assert_all_responses_were_requested=False)
+def test_file_like_body_is_refused(httpx_mock, tmp_path):
+    """
+    _request replays the call once on 401, so a body it cannot re-send must be
+    rejected up front rather than silently uploading nothing on the retry.
+    """
+    httpx_mock.add_response(method="POST", url=LOGIN_URL, json=LOGIN_PAYLOAD)
+    path = tmp_path / "ride.fit"
+    path.write_bytes(b"payload")
+
+    c = EndurainClient(base_url=BASE_URL, username="u", password="p")
+    with path.open("rb") as handle:
+        with pytest.raises(TypeError, match="already-consumed stream"):
+            c.post("/activities/create/upload", files={"file": ("ride.fit", handle)})
+
+
+@pytest.mark.httpx_mock(assert_all_responses_were_requested=False)
+def test_bytes_body_is_accepted(httpx_mock):
+    httpx_mock.add_response(method="POST", url=LOGIN_URL, json=LOGIN_PAYLOAD)
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE_URL}{API_PREFIX}/activities/create/upload",
+        status_code=201,
+        json=[],
+    )
+
+    c = EndurainClient(base_url=BASE_URL, username="u", password="p")
+    assert c.post("/activities/create/upload", files={"file": ("ride.fit", b"payload")}) == []

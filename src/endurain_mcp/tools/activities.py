@@ -3,18 +3,110 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from endurain_mcp.client import EndurainClient
+from endurain_mcp.client import EndurainAPIError, EndurainClient
 from endurain_mcp.tools.utils import format_pace as _format_pace
 from endurain_mcp.tools.utils import me_id as _me_id
+
+#: Extensions ``POST /activities/create/upload`` accepts.
+UPLOAD_EXTENSIONS = (".fit", ".gpx", ".tcx", ".gz")
+
+#: Server-side byte cap for an activity (and for a gzipped one).
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+
+#: Parsing runs inline in the request (gpxpy, geopy, timezonefinder), so an
+#: upload can outlast the client's default 30 s timeout by a long way.
+UPLOAD_TIMEOUT_SECONDS = 300.0
+
+#: The server sniffs the real type from the file's own bytes and only uses the
+#: declared one to check it against an allow-list that includes octet-stream,
+#: so this is the safe value for every supported extension.
+UPLOAD_CONTENT_TYPE = "application/octet-stream"
 
 
 def _enrich_activity(a: dict) -> dict:
     if a.get("pace") is not None:
         a["pace_formatted"] = _format_pace(a["pace"])
     return a
+
+
+def _read_upload_candidate(file_path: str) -> tuple[str, bytes]:
+    """
+    Validate an activity file locally and return ``(filename, payload)``.
+
+    Everything checked here is something the server would reject anyway; doing
+    it first turns a round-trip and an opaque error into a clear one.
+    """
+    path = Path(file_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"No such file: {path}")
+
+    extension = path.suffix.lower()
+    if extension not in UPLOAD_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported extension '{extension or path.name}'. Endurain accepts "
+            f"{', '.join(UPLOAD_EXTENSIONS)}."
+        )
+
+    size = path.stat().st_size
+    if size == 0:
+        raise ValueError(f"{path.name} is empty")
+    if size > MAX_UPLOAD_BYTES:
+        raise ValueError(
+            f"{path.name} is {size / 1024 / 1024:.1f} MiB, over the server's "
+            f"{MAX_UPLOAD_BYTES // 1024 // 1024} MiB cap"
+        )
+
+    # Read it all in: the client replays a request once on 401, and a file
+    # handle would be exhausted by then.
+    return path.name, path.read_bytes()
+
+
+def _explain_upload_failure(err: EndurainAPIError, filename: str) -> str:
+    """Turn an upload error status into something actionable."""
+    if err.status_code == 406:
+        return f"{filename}: extension rejected by the server ({err.detail})"
+    if err.status_code == 413:
+        return f"{filename}: over the server's {MAX_UPLOAD_BYTES // 1024 // 1024} MiB cap"
+    if err.status_code == 400:
+        return f"{filename}: rejected before parsing ({err.detail})"
+    if err.status_code == 404:
+        return f"{filename}: {err.detail} — the account has no usable profile"
+    if err.status_code == 500:
+        return (
+            f"{filename}: the parser raised. Endurain answers a fixed 'Internal "
+            "Server Error' here, so the reason is only in the server log. Known "
+            "cause: a file whose optional FIT fields are absent (Samsung Health "
+            "writes no session.total_elapsed_time, and can write an invalid "
+            "record timestamp)."
+        )
+    return f"{filename}: HTTP {err.status_code} ({err.detail})"
+
+
+def _upload_activity_file(client: EndurainClient, file_path: str) -> dict:
+    """Upload one activity file and summarise what the server created."""
+    filename, payload = _read_upload_candidate(file_path)
+    try:
+        created = client.post(
+            "/activities/create/upload",
+            files={"file": (filename, payload, UPLOAD_CONTENT_TYPE)},
+            timeout=UPLOAD_TIMEOUT_SECONDS,
+        )
+    except EndurainAPIError as err:
+        raise RuntimeError(_explain_upload_failure(err, filename)) from err
+
+    activities = [_enrich_activity(a) for a in (created or [])]
+    result = {
+        "file": filename,
+        "created_count": len(activities),
+        "activities": activities,
+    }
+    if not activities:
+        result["note"] = "The server accepted the file but parsed no activity out of it."
+    return result
 
 
 def _enrich_lap(lap: dict) -> dict:
@@ -257,6 +349,55 @@ def register(mcp: FastMCP, client: EndurainClient) -> None:
             Confirmation message.
         """
         return client.delete(f"/activities/{activity_id}/delete")
+
+    @mcp.tool()
+    def upload_activity(file_path: str) -> dict:
+        """
+        Upload an activity file (.fit, .gpx, .tcx or .gz) and create its activities.
+
+        The file is read from the machine running this MCP server, not from the
+        Endurain host. One .fit can hold several activities, so the server may
+        create more than one out of a single upload.
+
+        Endurain does not deduplicate: uploading the same file twice creates the
+        activities twice.
+
+        Args:
+            file_path: Path to the activity file on this machine.
+
+        Returns:
+            Dict with the filename, how many activities were created, and the
+            created activity objects.
+        """
+        return _upload_activity_file(client, file_path)
+
+    @mcp.tool()
+    def upload_activities(file_paths: list[str]) -> dict:
+        """
+        Upload several activity files, one after another.
+
+        A file that fails does not stop the rest; every failure is reported
+        with its reason. See `upload_activity` for the per-file caveats.
+
+        Args:
+            file_paths: Paths to the activity files on this machine.
+
+        Returns:
+            Dict with the total activities created, the per-file results, and
+            the files that failed.
+        """
+        succeeded: list[dict] = []
+        failed: list[dict] = []
+        for file_path in file_paths:
+            try:
+                succeeded.append(_upload_activity_file(client, file_path))
+            except (FileNotFoundError, ValueError, RuntimeError) as err:
+                failed.append({"file": file_path, "error": str(err)})
+        return {
+            "created_count": sum(item["created_count"] for item in succeeded),
+            "succeeded": succeeded,
+            "failed": failed,
+        }
 
     @mcp.tool()
     def get_activity_streams(activity_id: int) -> list[dict]:

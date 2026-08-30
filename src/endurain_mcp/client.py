@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -19,6 +20,73 @@ CLIENT_TYPE = "mobile"
 
 class AuthenticationError(Exception):
     """Raised when authentication against Endurain fails."""
+
+
+class EndurainAPIError(httpx.HTTPStatusError):
+    """
+    An Endurain API call came back with an error status.
+
+    Subclasses ``httpx.HTTPStatusError`` so callers already catching the httpx
+    exception keep working, and adds the server-supplied ``detail`` string,
+    which ``raise_for_status()`` on its own throws away.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request: httpx.Request,
+        response: httpx.Response,
+        detail: str | None = None,
+    ) -> None:
+        super().__init__(message, request=request, response=response)
+        self.status_code = response.status_code
+        self.detail = detail
+
+
+def _detail_from_response(response: httpx.Response) -> str | None:
+    """Extract FastAPI's ``detail`` field, falling back to the raw body."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.text.strip()[:200] or None
+    if isinstance(payload, dict) and payload.get("detail") is not None:
+        detail = payload["detail"]
+        return detail if isinstance(detail, str) else str(detail)
+    return None
+
+
+def _iter_body_parts(kwargs: dict[str, Any]) -> Iterator[tuple[str, Any]]:
+    """Yield ``(label, payload)`` for every request body carried in kwargs."""
+    content = kwargs.get("content")
+    if content is not None:
+        yield "content", content
+
+    files = kwargs.get("files")
+    if files is None:
+        return
+    items = files.items() if isinstance(files, dict) else files
+    for field, value in items:
+        # httpx takes either the raw payload or a (filename, payload, type) tuple
+        if isinstance(value, tuple):
+            value = value[1] if len(value) > 1 else None
+        yield f"files[{field}]", value
+
+
+def _reject_unreplayable_body(kwargs: dict[str, Any]) -> None:
+    """
+    Refuse request bodies that cannot survive the 401 retry.
+
+    ``_request`` replays the call once after a forced re-login, reusing the
+    same kwargs. A file object has already been consumed by then, so the retry
+    would silently send zero bytes instead of the upload. Callers pass bytes.
+    """
+    for label, value in _iter_body_parts(kwargs):
+        if hasattr(value, "read"):
+            raise TypeError(
+                f"{label} must be bytes, not a file-like object: the 401 retry "
+                "would re-send an already-consumed stream"
+            )
 
 
 class EndurainClient:
@@ -135,6 +203,7 @@ class EndurainClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         """Execute a request, retrying once on 401 (token invalidated server-side)."""
+        _reject_unreplayable_body(kwargs)
         headers = self._auth_headers()
         headers.update(kwargs.pop("headers", {}))
         response = self._http.request(method, f"{API_PREFIX}{path}", headers=headers, **kwargs)
@@ -147,7 +216,16 @@ class EndurainClient:
             headers = self._auth_headers()
             response = self._http.request(method, f"{API_PREFIX}{path}", headers=headers, **kwargs)
 
-        response.raise_for_status()
+        if response.is_error:
+            detail = _detail_from_response(response)
+            message = f"HTTP {response.status_code} for {method} {API_PREFIX}{path}"
+            raise EndurainAPIError(
+                f"{message}: {detail}" if detail else message,
+                request=response.request,
+                response=response,
+                detail=detail,
+            )
+
         # Some endpoints return 204 No Content or an empty body
         if response.status_code == 204 or not response.content.strip():
             return None
